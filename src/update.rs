@@ -24,7 +24,7 @@ pub const CHECK_INTERVAL_SECS: u64 = 86_400;
 pub const NOTICE_TIMEOUT_SECS: u64 = 2;
 /// An explicit `upgrade` can wait a little longer.
 pub const FETCH_TIMEOUT_SECS: u64 = 10;
-const NO_CHECK_VARS: [&str; 3] = ["CI", "CHATGPT_USE_NO_UPDATE_CHECK", "USE_NO_UPDATE_CHECK"];
+const NO_CHECK_VARS: [&str; 4] = ["CI", "CHATGPT_USE_NO_UPDATE_CHECK", "USE_NO_UPDATE_CHECK", "USE_NO_AUTOUPDATE"];
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")

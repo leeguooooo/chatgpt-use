@@ -573,6 +573,19 @@ const SEND_BUTTON_SELECTOR: &str = concat!(
     r#"form[data-chatgpt-composer] button[type="submit"]"#,
 );
 
+// Record only categorical UI state. Never include prompt text or DOM markup.
+fn js_submit_state() -> String {
+    let selector = serde_json::to_string(SEND_BUTTON_SELECTOR).unwrap();
+    r#"(() => {
+      const c = document.querySelector('[data-cgu-composer]') || document.querySelector('#prompt-textarea');
+      const b = document.querySelector(SELECTOR);
+      return JSON.stringify({
+        composer: !c ? 'missing' : (c.value ?? c.textContent ?? '').trim() ? 'nonempty' : 'empty',
+        send: !b ? 'missing' : b.matches(':disabled,[aria-disabled="true"]') ? 'disabled' : 'enabled'
+      });
+    })()"#.replace("SELECTOR", &selector)
+}
+
 /// Dispatch a synthetic Enter on the stamped composer (see `submit`).
 const JS_DISPATCH_ENTER: &str = r#"(() => {
   const el = document.querySelector('[data-cgu-composer]') || document.querySelector('#prompt-textarea');
@@ -2093,11 +2106,17 @@ impl Channel {
                     budget,
                 );
                 if !self.await_user_turn(baseline_users, Duration::from_secs(5), budget) {
+                    let state = ab_eval(&self.ab, &js_submit_state(), &self.session, budget)
+                        .unwrap_or_default();
+                    let field = |key: &str| match state.get(key).and_then(|v| v.as_str()) {
+                        Some(v @ ("empty" | "nonempty" | "missing" | "disabled" | "enabled")) => v,
+                        _ => "unknown",
+                    };
                     return Err(SubmitFailure::Ambiguous(anyhow!(
-                        "the message was never submitted: no new user turn appeared \
-                         after pressing Enter, clicking the send button, and dispatching \
-                         fallback Enter. The composer may be disabled (rate limit, expired \
-                         session) or the page layout changed."
+                        "submission unconfirmed: no new user turn appeared after Enter, \
+                         send button and fallback Enter (composer={}, send={}). \
+                         Check the conversation before retrying.",
+                        field("composer"), field("send")
                     )));
                 }
             }
@@ -4199,6 +4218,7 @@ mod tests {
             ("clear_composer", JS_CLEAR_COMPOSER),
             ("composer_fingerprint", JS_COMPOSER_FINGERPRINT),
             ("insert_hello", &js_insert_text("hello")),
+            ("submit_state", &js_submit_state()),
             ("find_picker", JS_FIND_PICKER),
             ("mention_menu", &js_mention_menu("chatgpt-use")),
             ("connector_pill", &js_connector_pill("chatgpt-use")),

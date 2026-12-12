@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const OPT_OUTS: [&str; 3] = ["CI", "CHATGPT_USE_NO_UPDATE_CHECK", "USE_NO_UPDATE_CHECK"];
+const OPT_OUTS: [&str; 4] = ["CI", "CHATGPT_USE_NO_UPDATE_CHECK", "USE_NO_UPDATE_CHECK", "USE_NO_AUTOUPDATE"];
 
 fn temp_home(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("chatgpt-use-notice-{}-{tag}", std::process::id()));

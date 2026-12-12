@@ -29,6 +29,15 @@ function page(html) {
 
 const cases = [];
 const test = (name, fn) => cases.push([name, fn]);
+test("submission diagnostics include state only", () => {
+  for (const [html, composer, send] of [
+    ['<form><div data-cgu-composer>private</div><button aria-label="发送" aria-disabled="true"></button></form>', "nonempty", "disabled"],
+    ['<textarea id="prompt-textarea"> </textarea><button id="composer-submit-button"></button>', "empty", "enabled"],
+    ['<button aria-label="Send feedback"></button>', "missing", "missing"],
+    ['<button data-testid="send-button" disabled></button>', "missing", "disabled"],
+  ]) assert.deepEqual(page(html)("submit_state"), { composer, send });
+});
+
 
 test("author-role renderer", () => {
   const run = page(`

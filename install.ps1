@@ -3,13 +3,18 @@
 $ErrorActionPreference = 'Stop'
 $repo = 'leeguooooo/chatgpt-use'
 $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest"
-$asset = $release.assets | Where-Object { $_.name -match 'x86_64-pc-windows-msvc' -and $_.name -match '\.zip$' } | Select-Object -First 1
-if (-not $asset) { throw 'No Windows release asset found (expected x86_64-pc-windows-msvc.zip).' }
+$asset = $release.assets | Where-Object { $_.name -match '^chatgpt-use-x86_64-pc-windows-(msvc|gnu)\.zip$' -and $_.name -match '\.zip$' } | Select-Object -First 1
+if (-not $asset) { throw 'No Windows release asset found (expected Windows x64 zip).' }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("chatgpt-use-" + [guid]::NewGuid())
 $null = New-Item -ItemType Directory -Path $tmp
 try {
   $zip = Join-Path $tmp $asset.name
   Invoke-WebRequest $asset.browser_download_url -OutFile $zip
+  $sum = $release.assets | Where-Object { $_.name -eq ($asset.name + '.sha256') } | Select-Object -First 1
+  if (-not $sum) { throw 'Missing checksum' }
+  Invoke-WebRequest $sum.browser_download_url -OutFile "$zip.sha256"
+  $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0]
+  if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
   Expand-Archive $zip -DestinationPath $tmp -Force
   # Keep one stable custom-bin directory instead of adding one PATH entry per
   # tool. Override with CGU_BIN_DIR when desired.

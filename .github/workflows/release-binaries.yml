@@ -25,15 +25,40 @@ permissions:
   contents: write
 
 jobs:
+  private:
+    if: github.repository_owner == 'leeguooooo' && vars.USE_HOSTED_RUNNERS != 'true'
+    runs-on: [self-hosted, build]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,x86_64-pc-windows-gnu,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+      - run: bash scripts/build-private.sh
+      - name: Publish the complete set
+        run: |
+          gh release create "$TAG" --draft --verify-tag --generate-notes dist/*
+          gh release edit "$TAG" --draft=false --latest
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+
   build:
+    if: github.repository_owner != 'leeguooooo' || vars.USE_HOSTED_RUNNERS == 'true'
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os == 'build' && fromJSON('["self-hosted","build"]') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # Self-hosted: aarch64-apple-darwin only on the build Mac (no Rosetta for x86_64; Linux and
-        # Windows stay on GitHub-hosted runners, used when USE_HOSTED_RUNNERS=true).
-        include: ${{ fromJSON((vars.USE_HOSTED_RUNNERS == 'true' || github.repository_owner != 'leeguooooo') && '[{"os":"macos-26","target":"aarch64-apple-darwin"},{"os":"macos-26-intel","target":"x86_64-apple-darwin"},{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"},{"os":"ubuntu-latest","target":"aarch64-unknown-linux-gnu"},{"os":"windows-latest","target":"x86_64-pc-windows-msvc"}]' || '[{"os":"build","target":"aarch64-apple-darwin"}]') }}
+        include:
+          - {os: macos-26, target: aarch64-apple-darwin}
+          - {os: macos-26-intel, target: x86_64-apple-darwin}
+          - {os: ubuntu-latest, target: x86_64-unknown-linux-gnu}
+          - {os: ubuntu-latest, target: aarch64-unknown-linux-gnu}
+          - {os: windows-latest, target: x86_64-pc-windows-msvc}
     steps:
       - uses: actions/checkout@v4
         with:

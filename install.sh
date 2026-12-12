@@ -46,11 +46,10 @@ trap 'rm -rf "$tmp"' EXIT
 say "==> downloading $url"
 curl -fsSL "$url" -o "$tmp/$asset" || die "download failed — does release $tag ship $asset?"
 
-# verify checksum if published alongside
-if curl -fsSL "$url.sha256" -o "$tmp/$asset.sha256" 2>/dev/null; then
-  ( cd "$tmp" && (sha256sum -c "$asset.sha256" 2>/dev/null \
-                  || shasum -a 256 -c "$asset.sha256")) || die "checksum mismatch"
-fi
+curl -fsSL "$url.sha256" -o "$tmp/$asset.sha256" || die "checksum missing"
+expected="$(awk 'NR == 1 {print $1}' "$tmp/$asset.sha256")"
+if command -v sha256sum >/dev/null; then actual=$(sha256sum "$tmp/$asset"); else actual=$(shasum -a 256 "$tmp/$asset"); fi
+[ "$expected" = "${actual%% *}" ] || die "checksum mismatch"
 
 tar -xzf "$tmp/$asset" -C "$tmp"
 mkdir -p "$INSTALL_DIR"
