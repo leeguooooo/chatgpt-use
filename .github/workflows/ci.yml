@@ -96,7 +96,8 @@ jobs:
 
   release:
     needs: prepare-release
-    if: needs.prepare-release.outputs.tag != ''
+    if: >-
+      !cancelled() && needs.prepare-release.result == 'success' && needs.prepare-release.outputs.tag != ''
     permissions:
       contents: write
     uses: ./.github/workflows/release-binaries.yml
