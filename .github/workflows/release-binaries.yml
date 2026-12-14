@@ -37,7 +37,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin,x86_64-pc-windows-gnu,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
-      - run: bash scripts/build-private.sh
+      - name: Verify all targets in the same toolchain as cargo
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          rustup target add --toolchain stable x86_64-apple-darwin x86_64-pc-windows-gnu x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            ls "$(rustc --target "$target" --print target-libdir)"/libcore-*.rlib >/dev/null
+          done
+          bash scripts/build-private.sh
       - name: Publish the complete set
         run: |
           gh release create "$TAG" --draft --verify-tag --generate-notes dist/*
