@@ -368,6 +368,20 @@ test("picker: the Nov 2026 button is not matched on its translated label", () =>
   assert.equal(p.label, "即时");
 });
 
+test("picker: the visible Chinese composer beats a stale test id outside its form", () => {
+  const run = withLayout(page(`<button aria-haspopup="menu" data-testid="model-switcher-dropdown-button">stale</button>
+    <form data-chatgpt-composer><div contenteditable="true" data-lexical-editor="true" role="textbox"></div>
+    ${PICKER_2026_11.replace("Instant", "即时")}</form>`));
+  assert.equal(run("find_picker").label, "即时");
+});
+
+test("Chinese submit diagnosis ignores feedback controls and stale forms", () => {
+  const run = page(`<form inert><button disabled data-testid="send-button"></button></form>
+    <form><div data-cgu-composer>question</div><button disabled aria-label="发送反馈"></button>
+    <button aria-label="发送消息 (Enter)"></button></form>`);
+  assert.deepEqual(run("submit_state"), {composer:"nonempty",send:"enabled"});
+});
+
 test("picker: a hidden earlier composer's picker is not chosen, nor counted as a second", () => {
   const run = withLayout(page(`
     <div hidden><form data-chatgpt-composer>

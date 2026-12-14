@@ -568,8 +568,8 @@ const SEND_BUTTON_SELECTOR: &str = concat!(
     r#"button[data-testid="fruitjuice-send-button"], "#,
     r#"button#composer-submit-button, "#,
     r#"form:has([data-cgu-composer]) button[data-testid*="send"], "#,
-    r#"form:has([data-cgu-composer]) button[aria-label*="Send" i], "#,
-    r#"form:has([data-cgu-composer]) button[aria-label*="发送"], "#,
+    r#"form:has([data-cgu-composer]) button[aria-label="Send" i], form:has([data-cgu-composer]) button[aria-label^="Send message" i], "#,
+    r#"form:has([data-cgu-composer]) button[aria-label="发送"], form:has([data-cgu-composer]) button[aria-label^="发送消息"], form:has([data-cgu-composer]) button[aria-label="傳送訊息"], "#,
     r#"form[data-chatgpt-composer] button[type="submit"]"#,
 );
 
@@ -578,7 +578,10 @@ fn js_submit_state() -> String {
     let selector = serde_json::to_string(SEND_BUTTON_SELECTOR).unwrap();
     r#"(() => {
       const c = document.querySelector('[data-cgu-composer]') || document.querySelector('#prompt-textarea');
-      const b = document.querySelector(SELECTOR);
+      const candidates = [...document.querySelectorAll(SELECTOR)].filter(el =>
+        !el.closest('[hidden],[inert],[aria-hidden="true"],[data-active="false"]'));
+      const form = c && c.closest('form');
+      const b = form ? candidates.find(el => form.contains(el)) : candidates[0];
       return JSON.stringify({
         composer: !c ? 'missing' : (c.value ?? c.textContent ?? '').trim() ? 'nonempty' : 'empty',
         send: !b ? 'missing' : b.matches(':disabled,[aria-disabled="true"]') ? 'disabled' : 'enabled'
@@ -1130,27 +1133,30 @@ const JS_FIND_PICKER: &str = concat!(
   const form = composer && composer.closest('form');
   const REASONING = 'button[aria-haspopup="menu"][data-composer-navigation-target="reasoning"], ' +
     'button[aria-haspopup="menu"][data-selected-reasoning-effort]';
-  for (const [via, sel, scoped] of [
-    ['testid', 'button[data-testid="model-switcher-dropdown-button"][aria-haspopup="menu"]', false],
-    ['trigger', 'button[data-codex-intelligence-trigger="true"][aria-haspopup="menu"]', false],
-    ['reasoning', REASONING, true],
-    ['tone', 'button[aria-haspopup="menu"][data-tone="neutral"]', false],
-  ]) {
-    if (scoped && form) {
-      const inForm = [...form.querySelectorAll(sel)].filter(live);
-      if (inForm.length === 1) return at(inForm[0], via);
+  const choices = [
+    ['testid', 'button[data-testid="model-switcher-dropdown-button"][aria-haspopup="menu"]'],
+    ['trigger', 'button[data-codex-intelligence-trigger="true"][aria-haspopup="menu"]'],
+    ['reasoning', REASONING] ,
+    ['tone', 'button[aria-haspopup="menu"][data-tone="neutral"]'],
+  ];
+  // A stale desktop/mobile toolbar may still have the older test id.
+  // Prefer the active editor's own controls across all selector generations.
+  for (const root of form ? [form, document] : [document]) {
+    for (const [via, sel] of choices) {
+      const hits = [...root.querySelectorAll(sel)].filter(live);
+      if (hits.length === 1) return at(hits[0], via);
+      if (hits.length > 1) return JSON.stringify({ok:false,error:'ambiguous model picker: ' + via});
     }
-    const hits = [...document.querySelectorAll(sel)].filter(scoped ? live : visible);
-    if (hits.length === 1) return at(hits[0], via);
   }
-  const plus = document.querySelector('[data-testid="composer-plus-btn"]');
+  const plus = [...(form || document).querySelectorAll('[data-testid="composer-plus-btn"]')].find(live);
   if (!plus) {
     const menus = form ? [...form.querySelectorAll('button[aria-haspopup="menu"]')].filter(live).length : 0;
     return JSON.stringify({ok: false, error: 'composer toolbar not found (no known picker markup; ' +
       (form ? menus + ' menu button(s) in the composer form' : 'no composer form') + ')'});
   }
   const rowTop = plus.getBoundingClientRect().top;
-  const hits = [...document.querySelectorAll('button[aria-haspopup="menu"]')].filter(b => {
+  const hits = [...(form || document).querySelectorAll('button[aria-haspopup="menu"]')].filter(b => {
+    if (!live(b)) return false;
     if (b.getAttribute('data-testid') === 'composer-plus-btn') return false;
     const r = b.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && Math.abs(r.top - rowTop) < 6;
