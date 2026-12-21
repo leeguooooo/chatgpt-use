@@ -269,12 +269,60 @@ fn plain_path(p: &str) -> String {
 
 /// The ask message: each context file, then stdin, as fenced blocks, then the
 /// prompt.
+#[derive(Debug, PartialEq, Eq)]
+struct FileSelection { path: String, lines: Option<Vec<usize>> }
+
+fn parse_file_selection(spec: &str) -> Result<FileSelection> {
+    let Some((path, suffix)) = spec.rsplit_once(':') else { return Ok(FileSelection { path: spec.into(), lines: None }); };
+    if !suffix.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-') { return Ok(FileSelection { path: spec.into(), lines: None }); }
+    if path.is_empty() || suffix.is_empty() { anyhow::bail!("invalid line selector in --file {spec:?}"); }
+    let mut lines = Vec::new();
+    for part in suffix.split(',') {
+        if part.is_empty() { anyhow::bail!("empty item in --file line selector: {spec:?}"); }
+        if let Some((a, b)) = part.split_once('-') {
+            if a.is_empty() || b.is_empty() || b.contains('-') { anyhow::bail!("invalid line range {part:?}"); }
+            let start: usize = a.parse().context("invalid line range start")?;
+            let end: usize = b.parse().context("invalid line range end")?;
+            if start == 0 || end == 0 || start > end { anyhow::bail!("line range must be positive and ascending: {part:?}"); }
+            lines.extend(start..=end);
+        } else {
+            let n: usize = part.parse().context("invalid line number")?;
+            if n == 0 { anyhow::bail!("line numbers are one-based; 0 is invalid"); }
+            lines.push(n);
+        }
+    }
+    Ok(FileSelection { path: path.into(), lines: Some(lines) })
+}
+
+fn select_file_lines(contents: &str, lines: &[usize], spec: &str) -> Result<String> {
+    let all: Vec<&str> = contents.lines().collect();
+    if let Some(&n) = lines.iter().find(|&&n| n > all.len()) { anyhow::bail!("line {n} in --file {spec:?} exceeds file length ({})", all.len()); }
+    Ok(lines.iter().map(|&n| format!("{n}| {}", all[n - 1])).collect::<Vec<_>>().join("\n"))
+}
+
+fn format_line_ranges(lines: &[usize]) -> String {
+    let mut out = Vec::new(); let mut it = lines.iter().copied();
+    if let Some(mut start) = it.next() { let mut end = start; for n in it {
+        if n == end + 1 { end = n; } else { out.push(if start == end { start.to_string() } else { format!("{start}-{end}") }); start = n; end = n; }
+    } out.push(if start == end { start.to_string() } else { format!("{start}-{end}") }); }
+    out.join(",")
+}
+
 fn ask_message(input: &AskInput) -> Result<String> {
     let mut files = Vec::new();
-    for path in &input.files {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("failed to read context file: {path}"))?;
-        files.push((path.clone(), contents));
+    for spec in &input.files {
+        let selection = parse_file_selection(spec)?;
+        let contents = fs::read_to_string(&selection.path)
+            .with_context(|| format!("failed to read context file: {}", selection.path))?;
+        let (display_path, contents) = match &selection.lines {
+            Some(lines) => {
+                let selected = select_file_lines(&contents, lines, spec)?;
+                let ranges = format_line_ranges(lines);
+                (format!("{} (lines: {ranges})", selection.path), selected)
+            }
+            None => (selection.path, contents),
+        };
+        files.push((display_path, contents));
     }
     Ok(compose(&files, input.context.as_deref(), &input.prompt))
 }
@@ -659,6 +707,64 @@ mod tests {
         assert_eq!(plain_path(r"\\?\UNC\nas\share\a.png"), r"\\nas\share\a.png");
         assert_eq!(plain_path(r"\\nas\share\a.png"), r"\\nas\share\a.png");
         assert_eq!(plain_path("/tmp/a.png"), "/tmp/a.png");
+    }
+
+    #[test]
+    fn parses_file_selection_without_line_selector() {
+        for path in ["src/main.rs", r"C:\Users\me\main.rs"] {
+            assert_eq!(parse_file_selection(path).unwrap(), FileSelection { path: path.into(), lines: None });
+        }
+    }
+
+    #[test]
+    fn parses_single_line_range_and_chained_selectors() {
+        assert_eq!(parse_file_selection("a.rs:42").unwrap().lines, Some(vec![42]));
+        assert_eq!(parse_file_selection("a.rs:3-5").unwrap().lines, Some(vec![3, 4, 5]));
+        assert_eq!(parse_file_selection("a.rs:1,4,5,9-11").unwrap().lines, Some(vec![1, 4, 5, 9, 10, 11]));
+        assert_eq!(parse_file_selection("a.rs:1-1").unwrap().lines, Some(vec![1]));
+    }
+
+    #[test]
+    fn windows_drive_colon_is_not_mistaken_for_a_selector() {
+        let selection = parse_file_selection(r"C:\src\main.rs").unwrap();
+        assert_eq!(selection.path, r"C:\src\main.rs");
+        assert_eq!(selection.lines, None);
+        let selection = parse_file_selection(r"C:\src\main.rs:3-5").unwrap();
+        assert_eq!(selection.path, r"C:\src\main.rs");
+        assert_eq!(selection.lines, Some(vec![3, 4, 5]));
+    }
+
+    #[test]
+    fn rejects_invalid_line_selectors() {
+        for spec in ["a.rs:0", "a.rs:-1", "a.rs:3-2", "a.rs:1,,2", "a.rs:", ":", "a.rs:1-", "a.rs:-3", "a.rs:1-2-3"] {
+            assert!(parse_file_selection(spec).is_err(), "expected {spec:?} to fail");
+        }
+    }
+
+    #[test]
+    fn selects_lines_with_numbers_and_formats_ranges() {
+        let contents = "one\ntwo\nthree\nfour\nfive\n";
+        let selected = select_file_lines(contents, &[1, 3, 4], "a.rs:1,3-4").unwrap();
+        assert_eq!(selected, "1| one\n3| three\n4| four");
+        assert_eq!(format_line_ranges(&[1, 4, 5, 9, 10, 11]), "1,4-5,9-11");
+        assert_eq!(format_line_ranges(&[42]), "42");
+        assert!(select_file_lines(contents, &[6], "a.rs:6").is_err());
+    }
+
+    #[test]
+    fn ask_message_includes_only_selected_file_lines() {
+        let dir = std::env::temp_dir().join(format!("cgu-ask-lines-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.rs");
+        fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+        let mut i = input("question");
+        i.files = vec![format!("{}:2,4", path.display())];
+        let message = ask_message(&i).unwrap();
+        assert!(message.contains(&format!("Context file: {} (lines: 2,4)", path.display())));
+        assert!(message.contains("2| two\n4| four"));
+        assert!(!message.contains("1| one"));
+        assert!(!message.contains("3| three"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

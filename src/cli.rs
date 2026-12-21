@@ -200,7 +200,8 @@ pub struct ChannelArgs {
 pub struct AskArgs {
     /// The question / instruction to send to ChatGPT.
     pub prompt: String,
-    /// Files whose contents are prepended as context (repeatable).
+    /// Files whose contents are prepended as context (repeatable). Use path:lines
+    /// to select lines, e.g. src/main.rs:42 or src/main.rs:3-10,15.
     #[arg(long = "file")]
     pub files: Vec<String>,
     /// Images uploaded to the message as attachments, so ChatGPT can see them
