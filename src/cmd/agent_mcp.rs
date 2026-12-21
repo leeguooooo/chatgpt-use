@@ -25,7 +25,7 @@
 
 use crate::channel::{with_cancel_flag, ChannelOptions};
 use crate::cli::{AgentMcpArgs, CancelArgs, ChannelArgs, ResumeArgs};
-use crate::cmd::ask::{self, AskInput, SchemaSource};
+use crate::cmd::ask::{self, AskInput, FileArg, SchemaSource};
 use crate::receipt;
 use anyhow::Result;
 use serde_json::{json, Map, Value};
@@ -400,13 +400,32 @@ impl<B: Backend> Server<B> {
         }
         let opts = channel_options(&channel);
         let token = new_owner_token(self.seq.fetch_add(1, Ordering::SeqCst));
+        let paths: Vec<String> = args
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let lines: Option<Vec<String>> = args
+            .get("lines")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+        if let Some(lines) = &lines {
+            if lines.len() != paths.len() {
+                self.error(&id, -32602, format!("lines has {} entries but files has {}; give one line selector per file, or none", lines.len(), paths.len()));
+                return None;
+            }
+        }
+        let files: Vec<FileArg> = match &lines {
+            Some(specs) => paths
+                .into_iter()
+                .zip(specs)
+                .map(|(path, spec)| FileArg { path, lines: (!spec.is_empty()).then(|| spec.clone()) })
+                .collect(),
+            None => paths.into_iter().map(|path| FileArg { path, lines: None }).collect(),
+        };
         let input = AskInput {
             prompt: args["prompt"].as_str().unwrap_or_default().to_string(),
-            files: args
-                .get("files")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default(),
+            files,
             images: args
                 .get("images")
                 .and_then(Value::as_array)
@@ -642,6 +661,7 @@ fn tool_list() -> Vec<Value> {
                     "prompt": {"type": "string", "minLength": 1},
                     "context": {"type": "string", "description": "Context text sent before the prompt."},
                     "files": {"type": "array", "items": {"type": "string"}, "description": "Paths whose contents are sent as context."},
+                    "lines": {"type": "array", "items": {"type": "string"}, "description": "One line selector per files entry, same order: 42, 3-10 or 1,4,5,9-11 (1-based). An empty entry sends the whole file. Selected lines go as 'N| line' context."},
                     "images": {"type": "array", "items": {"type": "string"}, "maxItems": 10, "description": "Image paths (png, jpg, gif, webp) uploaded as attachments ChatGPT can see."},
                     "output_schema": schema,
                     "request_id": request_id,

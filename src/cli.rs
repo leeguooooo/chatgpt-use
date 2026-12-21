@@ -200,10 +200,15 @@ pub struct ChannelArgs {
 pub struct AskArgs {
     /// The question / instruction to send to ChatGPT.
     pub prompt: String,
-    /// Files whose contents are prepended as context (repeatable). Use path:lines
-    /// to select lines, e.g. src/main.rs:42 or src/main.rs:3-10,15.
+    /// Files whose contents are prepended as context (repeatable).
     #[arg(long = "file")]
     pub files: Vec<String>,
+    /// Line selector for the --file it follows: a single line (42), a range
+    /// (3-10) or a list (1,4,5,9-11), 1-based (repeatable; at most one --line
+    /// per --file). Selected lines are sent as "N| line" context, at most
+    /// 512 KiB in total across one ask.
+    #[arg(long = "line", value_name = "SPEC")]
+    pub lines: Vec<String>,
     /// Images uploaded to the message as attachments, so ChatGPT can see them
     /// (repeatable; png, jpg, jpeg, gif or webp). Plain ask mode only.
     #[arg(long = "image")]
