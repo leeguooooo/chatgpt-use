@@ -267,12 +267,19 @@ fn plain_path(p: &str) -> String {
     p.strip_prefix(r"\\?\").unwrap_or(p).to_string()
 }
 
-/// The ask message: each context file, then stdin, as fenced blocks, then the
-/// prompt.
 #[derive(Debug, PartialEq, Eq)]
 struct FileSelection { path: String, lines: Option<Vec<usize>> }
 
+/// Upper bound on how many lines one `--file` selector may expand to, so a
+/// crafted range cannot allocate unbounded memory before the file is opened.
+const MAX_SELECTED_LINES: usize = 1_000_000;
+
 fn parse_file_selection(spec: &str) -> Result<FileSelection> {
+    // A spec that exists on disk keeps its literal meaning, so legacy paths
+    // that merely look like selectors (`notes:1`) never change behavior.
+    if std::path::Path::new(spec).is_file() {
+        return Ok(FileSelection { path: spec.into(), lines: None });
+    }
     let Some((path, suffix)) = spec.rsplit_once(':') else { return Ok(FileSelection { path: spec.into(), lines: None }); };
     if !suffix.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-') { return Ok(FileSelection { path: spec.into(), lines: None }); }
     if path.is_empty() || suffix.is_empty() { anyhow::bail!("invalid line selector in --file {spec:?}"); }
@@ -284,10 +291,17 @@ fn parse_file_selection(spec: &str) -> Result<FileSelection> {
             let start: usize = a.parse().context("invalid line range start")?;
             let end: usize = b.parse().context("invalid line range end")?;
             if start == 0 || end == 0 || start > end { anyhow::bail!("line range must be positive and ascending: {part:?}"); }
+            let width = end - start + 1;
+            if lines.len().saturating_add(width) > MAX_SELECTED_LINES {
+                anyhow::bail!("line selector in --file {spec:?} selects more than {MAX_SELECTED_LINES} lines");
+            }
             lines.extend(start..=end);
         } else {
             let n: usize = part.parse().context("invalid line number")?;
             if n == 0 { anyhow::bail!("line numbers are one-based; 0 is invalid"); }
+            if lines.len() >= MAX_SELECTED_LINES {
+                anyhow::bail!("line selector in --file {spec:?} selects more than {MAX_SELECTED_LINES} lines");
+            }
             lines.push(n);
         }
     }
@@ -308,21 +322,29 @@ fn format_line_ranges(lines: &[usize]) -> String {
     out.join(",")
 }
 
+/// Read one `--file` spec (`path` or `path:lines`) into the display path
+/// (annotated with the selected ranges) and the content to attach. Shared by
+/// the plain ask core and the delegation modes so both honor selectors.
+fn load_context_file(spec: &str) -> Result<(String, String)> {
+    let selection = parse_file_selection(spec)?;
+    let contents = fs::read_to_string(&selection.path)
+        .with_context(|| format!("failed to read context file: {}", selection.path))?;
+    match &selection.lines {
+        Some(lines) => {
+            let selected = select_file_lines(&contents, lines, spec)?;
+            let ranges = format_line_ranges(lines);
+            Ok((format!("{} (lines: {ranges})", selection.path), selected))
+        }
+        None => Ok((selection.path, contents)),
+    }
+}
+
+/// The ask message: each context file, then stdin, as fenced blocks, then the
+/// prompt.
 fn ask_message(input: &AskInput) -> Result<String> {
     let mut files = Vec::new();
     for spec in &input.files {
-        let selection = parse_file_selection(spec)?;
-        let contents = fs::read_to_string(&selection.path)
-            .with_context(|| format!("failed to read context file: {}", selection.path))?;
-        let (display_path, contents) = match &selection.lines {
-            Some(lines) => {
-                let selected = select_file_lines(&contents, lines, spec)?;
-                let ranges = format_line_ranges(lines);
-                (format!("{} (lines: {ranges})", selection.path), selected)
-            }
-            None => (selection.path, contents),
-        };
-        files.push((display_path, contents));
+        files.push(load_context_file(spec)?);
     }
     Ok(compose(&files, input.context.as_deref(), &input.prompt))
 }
@@ -548,10 +570,9 @@ fn finish_receipt(path: Option<&std::path::Path>, envelope: &serde_json::Value) 
 fn run_delegation_mode(args: &AskArgs, opts: ChannelOptions, stdin: Option<&str>) -> Result<()> {
     // Collect all --file contents (and stdin) into one compact context block.
     let mut context = String::new();
-    for file_path in &args.files {
-        let contents = fs::read_to_string(file_path)
-            .with_context(|| format!("failed to read context file: {file_path}"))?;
-        context.push_str(&format!("### File: {file_path}\n{}\n\n", fenced(&contents)));
+    for file_spec in &args.files {
+        let (path, contents) = load_context_file(file_spec)?;
+        context.push_str(&format!("### File: {path}\n{}\n\n", fenced(&contents)));
     }
     if let Some(text) = stdin {
         context.push_str(&format!("### stdin\n{}\n\n", fenced(text)));
@@ -764,6 +785,48 @@ mod tests {
         assert!(message.contains("2| two\n4| four"));
         assert!(!message.contains("1| one"));
         assert!(!message.contains("3| three"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_literal_path_wins_over_selector_syntax() {
+        let dir = std::env::temp_dir().join(format!("cgu-literal-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let shadow = dir.join("notes:1");
+        fs::write(&shadow, "literal\n").unwrap();
+        let spec = shadow.display().to_string();
+        let selection = parse_file_selection(&spec).unwrap();
+        assert_eq!(selection, FileSelection { path: spec.clone(), lines: None });
+        fs::remove_file(&shadow).unwrap();
+        fs::write(dir.join("notes"), "whole\n").unwrap();
+        let selection = parse_file_selection(&spec).unwrap();
+        assert_eq!(selection.path, dir.join("notes").display().to_string());
+        assert_eq!(selection.lines, Some(vec![1]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_runaway_line_ranges() {
+        for spec in ["a.rs:1-2000000", "a.rs:1-99999999999", "a.rs:1-600000,600001-1200000"] {
+            assert!(parse_file_selection(spec).is_err(), "expected {spec:?} to fail");
+        }
+    }
+
+    #[test]
+    fn load_context_file_applies_selector_and_annotates_path() {
+        let dir = std::env::temp_dir().join(format!("cgu-load-ctx-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.rs");
+        fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+        let spec = format!("{}:2,4", path.display());
+        let (display, contents) = load_context_file(&spec).unwrap();
+        assert_eq!(display, format!("{} (lines: 2,4)", path.display()));
+        assert_eq!(contents, "2| two\n4| four");
+        let plain = path.display().to_string();
+        let (display, contents) = load_context_file(&plain).unwrap();
+        assert_eq!(display, plain);
+        assert_eq!(contents, "one\ntwo\nthree\nfour\n");
         let _ = fs::remove_dir_all(&dir);
     }
 
