@@ -21,19 +21,21 @@ mod throttle; // account-wide rate-limit cooldown and request-pace warnings
 mod tools; // local tool executor (read_file / write_file / bash / grep / list_dir)
 mod update; // release check behind `upgrade` and the daily new-version notice
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use cli::{Cli, Command};
 
 fn main() {
     // clap has already handled --help / --version (they exit inside parse).
-    let cli = Cli::parse();
+    // Two steps so `ask` can pair each --line with the --file it follows.
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     if let Command::Upgrade(args) = &cli.command {
         std::process::exit(cmd::upgrade::run(args));
     }
     // Once a day: one "new version" line on stderr; stdout stays for results.
     update::maybe_notify(&mut std::io::stderr());
     let result = match &cli.command {
-        Command::Ask(args) => cmd::ask::run(args),
+        Command::Ask(args) => cmd::ask::run(args, &matches),
         Command::Run(args) => cmd::run::run(args),
         Command::Review(args) => cmd::review::run(args),
         Command::Serve(args) => cmd::serve::run(args),

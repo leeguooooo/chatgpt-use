@@ -35,6 +35,11 @@ use std::fs;
 /// ChatGPT's message limit anyway, and failing before sending is cheaper than
 /// a rejected turn.
 pub const STDIN_LIMIT: usize = 512 * 1024;
+/// Shared budget for everything the --line selectors render into one ask.
+/// Selectors exist to send a bounded excerpt; a pile of them (or a few huge
+/// lines) is stdin's problem in another shape, so it fails before sending.
+pub const SELECTED_BYTES_LIMIT: usize = 512 * 1024;
+
 /// How long default (auto) mode waits for the first byte from a piped stdin.
 /// Some harnesses hand a child an open pipe they never write to or close; a
 /// plain read would hang there for good.
@@ -42,11 +47,20 @@ const STDIN_FIRST_BYTE_WAIT: Duration = Duration::from_secs(5);
 /// How long default mode waits, in all, for a piped stdin to close.
 const STDIN_TOTAL_WAIT: Duration = Duration::from_secs(60);
 
+/// One `--file` together with its `--line` selector, as paired from the
+/// command line (see `pair_files_lines`). An MCP caller passes both arrays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileArg {
+    pub path: String,
+    /// Raw selector spec (`42`, `3-10`, `1,4,5,9-11`); `None` sends the whole file.
+    pub lines: Option<String>,
+}
+
 /// One ask, as every front end describes it.
 pub struct AskInput {
     pub prompt: String,
-    /// Context file paths, read by [`execute`].
-    pub files: Vec<String>,
+    /// Context files with their optional line selectors, read by [`execute`].
+    pub files: Vec<FileArg>,
     /// Image paths uploaded as attachments (see `Channel::attach_images`).
     pub images: Vec<String>,
     /// Context text already in hand (the CLI's stdin, an MCP argument).
@@ -65,7 +79,7 @@ pub enum SchemaSource {
     Inline(Value),
 }
 
-pub fn run(args: &AskArgs) -> Result<()> {
+pub fn run(args: &AskArgs, matches: &clap::ArgMatches) -> Result<()> {
     let opts = channel_opts_from_args(args);
     // A request with a receipt is one a caller may cancel: SIGTERM stops its
     // reply and records how that ended, instead of killing us mid-generation.
@@ -78,6 +92,9 @@ pub fn run(args: &AskArgs) -> Result<()> {
     if !args.images.is_empty() && args.mode != Mode::Ask {
         anyhow::bail!("--image works with plain ask only, not --mode {:?}", args.mode);
     }
+    // Pairing is a CLI-surface concern: fail before stdin is even read.
+    let files = pair_files_lines(matches)?;
+
 
     let mode = if args.no_stdin {
         StdinMode::Skip
@@ -94,7 +111,7 @@ pub fn run(args: &AskArgs) -> Result<()> {
             StdinRead::None => None,
             StdinRead::Failed(e) => return Err(e),
         };
-        return run_delegation_mode(args, opts, stdin.as_deref());
+        return run_delegation_mode(args, &files, opts, stdin.as_deref());
     }
 
     let machine = args.json || args.output_schema.is_some();
@@ -110,7 +127,7 @@ pub fn run(args: &AskArgs) -> Result<()> {
         read => {
             let input = AskInput {
                 prompt: args.prompt.clone(),
-                files: args.files.clone(),
+                files,
                 images: args.images.clone(),
                 context: match read {
                     StdinRead::Text(t) => Some(t),
@@ -267,14 +284,139 @@ fn plain_path(p: &str) -> String {
     p.strip_prefix(r"\\?\").unwrap_or(p).to_string()
 }
 
+/// Pair each `--line` with the `--file` it follows on the command line. clap
+/// keeps each option's repeats but loses the interleaving, so the raw matches
+/// are consulted: `indices_of` yields each value's argv position, `get_raw`
+/// the values themselves, in the same order. At most one --line per --file,
+/// and none before the first --file.
+fn pair_files_lines(matches: &clap::ArgMatches) -> Result<Vec<FileArg>> {
+    let Some((name, sub)) = matches.subcommand() else {
+        anyhow::bail!("expected a subcommand to pair --file with --line");
+    };
+    anyhow::ensure!(name == "ask", "--file/--line pairing applies to the ask subcommand");
+    let files: Vec<(usize, &std::ffi::OsStr)> = sub
+        .indices_of("files")
+        .into_iter()
+        .flatten()
+        .zip(sub.get_raw("files").into_iter().flatten())
+        .collect();
+    let mut lines: Vec<(usize, &std::ffi::OsStr)> = sub
+        .indices_of("lines")
+        .into_iter()
+        .flatten()
+        .zip(sub.get_raw("lines").into_iter().flatten())
+        .collect();
+    lines.sort_unstable();
+    let mut paired: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> =
+        files.iter().map(|(_, path)| (*path, None)).collect();
+    for (lidx, line) in &lines {
+        // The --file this --line follows: the last --file before it on argv.
+        let pos = match files.iter().rposition(|(fidx, _)| fidx < lidx) {
+            Some(pos) => pos,
+            None => anyhow::bail!("--line {line:?} appears before any --file"),
+        };
+        if paired[pos].1.is_some() {
+            anyhow::bail!("multiple --line for --file {}", paired[pos].0.to_string_lossy());
+        }
+        paired[pos].1 = Some(line);
+    }
+    paired
+        .into_iter()
+        .map(|(path, spec)| {
+            Ok(FileArg {
+                path: path.to_str().context("--file path is not valid unicode")?.to_string(),
+                lines: spec
+                    .map(|s| s.to_str().context("--line spec is not valid unicode").map(str::to_string))
+                    .transpose()?,
+            })
+        })
+        .collect()
+}
+
+/// Parse one `--line` spec (`42`, `3-10` or `1,4,5,9-11`) into ranges. The
+/// result stays lazy: a `1-999999999999` range costs one pair, never a vector
+/// of indices, and is only checked against the file's real length once the
+/// lines are rendered.
+fn parse_line_spec(spec: &str) -> Result<Vec<(usize, usize)>> {
+    anyhow::ensure!(!spec.is_empty(), "empty --line spec");
+    anyhow::ensure!(spec.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-'), "invalid characters in --line {spec:?}");
+    let mut ranges = Vec::new();
+    for part in spec.split(',') {
+        anyhow::ensure!(!part.is_empty(), "empty item in --line {spec:?}");
+        if let Some((a, b)) = part.split_once('-') {
+            anyhow::ensure!(!a.is_empty() && !b.is_empty() && !b.contains('-'), "invalid line range {part:?}");
+            let start: usize = a.parse().context("invalid line range start")?;
+            let end: usize = b.parse().context("invalid line range end")?;
+            anyhow::ensure!(start >= 1 && end >= start, "line ranges are 1-based and ascending: {part:?}");
+            ranges.push((start, end));
+        } else {
+            let n: usize = part.parse().context("invalid line number")?;
+            anyhow::ensure!(n >= 1, "line numbers are one-based; 0 is invalid");
+            ranges.push((n, n));
+        }
+    }
+    Ok(ranges)
+}
+
+/// Render the selected ranges as `N| line` context, charging every rendered
+/// line to the ask-wide `budget` and failing the moment it is exceeded, so an
+/// over-large selection is rejected before anything is sent.
+fn select_file_lines(contents: &str, ranges: &[(usize, usize)], path: &str, spec: &str, budget: &mut usize) -> Result<String> {
+    let all: Vec<&str> = contents.lines().collect();
+    let mut out = String::new();
+    for &(start, end) in ranges {
+        anyhow::ensure!(end <= all.len(), "--line {spec:?} on {path} selects beyond the end of the file ({} lines)", all.len());
+        for n in start..=end {
+            let piece = format!("{n}| {}", all[n - 1]);
+            *budget += piece.len() + 1;
+            anyhow::ensure!(*budget <= SELECTED_BYTES_LIMIT, "selected context exceeds {} KiB in total (reached while reading {path}); nothing was sent. Narrow the --line selectors.", SELECTED_BYTES_LIMIT / 1024);
+            if !out.is_empty() { out.push('\n'); }
+            out.push_str(&piece);
+        }
+    }
+    Ok(out)
+}
+
+/// The ranges as `1,4-5,9-11` for the context-file header: sorted and merged,
+/// so reordered or overlapping selectors annotate the same lines once.
+fn format_line_ranges(ranges: &[(usize, usize)]) -> String {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for &(start, end) in &sorted {
+        match merged.last_mut() {
+            Some((_, last)) if start <= last.saturating_add(1) => *last = (*last).max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged.iter().map(|&(s, e)| if s == e { s.to_string() } else { format!("{s}-{e}") }).collect::<Vec<_>>().join(",")
+}
+
+/// Read one `--file` and its optional `--line` selector into the display path
+/// (annotated with the selected ranges) and the content to attach. The spec is
+/// parsed before the file is read; the rendered selection adds to the ask-wide
+/// `budget`. Shared by the plain ask core and the delegation modes.
+fn load_context_file(file: &FileArg, budget: &mut usize) -> Result<(String, String)> {
+    let ranges = file.lines.as_deref().map(parse_line_spec).transpose()?;
+    let contents = fs::read_to_string(&file.path)
+        .with_context(|| format!("failed to read context file: {}", file.path))?;
+    match (ranges, file.lines.as_deref()) {
+        (Some(ranges), Some(spec)) => {
+            let selected = select_file_lines(&contents, &ranges, &file.path, spec, budget)?;
+            Ok((format!("{} (lines: {})", file.path, format_line_ranges(&ranges)), selected))
+        }
+        _ => Ok((file.path.clone(), contents)),
+    }
+}
+
 /// The ask message: each context file, then stdin, as fenced blocks, then the
 /// prompt.
 fn ask_message(input: &AskInput) -> Result<String> {
     let mut files = Vec::new();
-    for path in &input.files {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("failed to read context file: {path}"))?;
-        files.push((path.clone(), contents));
+    // One budget for every selection in this ask; see SELECTED_BYTES_LIMIT.
+    let mut budget = 0usize;
+    for file in &input.files {
+        files.push(load_context_file(file, &mut budget)?);
     }
     Ok(compose(&files, input.context.as_deref(), &input.prompt))
 }
@@ -497,13 +639,13 @@ fn finish_receipt(path: Option<&std::path::Path>, envelope: &serde_json::Value) 
 
 // ---- Non-Ask delegation modes -----------------------------------------------
 
-fn run_delegation_mode(args: &AskArgs, opts: ChannelOptions, stdin: Option<&str>) -> Result<()> {
+fn run_delegation_mode(args: &AskArgs, files: &[FileArg], opts: ChannelOptions, stdin: Option<&str>) -> Result<()> {
     // Collect all --file contents (and stdin) into one compact context block.
     let mut context = String::new();
-    for file_path in &args.files {
-        let contents = fs::read_to_string(file_path)
-            .with_context(|| format!("failed to read context file: {file_path}"))?;
-        context.push_str(&format!("### File: {file_path}\n{}\n\n", fenced(&contents)));
+    let mut budget = 0usize;
+    for file in files {
+        let (path, contents) = load_context_file(file, &mut budget)?;
+        context.push_str(&format!("### File: {path}\n{}\n\n", fenced(&contents)));
     }
     if let Some(text) = stdin {
         context.push_str(&format!("### stdin\n{}\n\n", fenced(text)));
@@ -612,6 +754,7 @@ fn channel_opts_from_args(args: &AskArgs) -> ChannelOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     fn input(prompt: &str) -> AskInput {
         AskInput {
@@ -659,6 +802,131 @@ mod tests {
         assert_eq!(plain_path(r"\\?\UNC\nas\share\a.png"), r"\\nas\share\a.png");
         assert_eq!(plain_path(r"\\nas\share\a.png"), r"\\nas\share\a.png");
         assert_eq!(plain_path("/tmp/a.png"), "/tmp/a.png");
+    }
+
+    #[test]
+    fn parses_line_specs_into_lazy_ranges() {
+        assert_eq!(parse_line_spec("42").unwrap(), vec![(42, 42)]);
+        assert_eq!(parse_line_spec("3-5").unwrap(), vec![(3, 5)]);
+        assert_eq!(parse_line_spec("1,4,5,9-11").unwrap(), vec![(1, 1), (4, 4), (5, 5), (9, 11)]);
+        assert_eq!(parse_line_spec("7-7").unwrap(), vec![(7, 7)]);
+    }
+
+    #[test]
+    fn rejects_invalid_line_specs() {
+        for spec in ["0", "-1", "3-2", "1,,2", "", "1-", "-3", "1-2-3", "abc", "a.rs:1"] {
+            assert!(parse_line_spec(spec).is_err(), "expected {spec:?} to fail");
+        }
+    }
+
+    fn ask_matches(args: &[&str]) -> clap::ArgMatches {
+        let mut argv = vec!["chatgpt-use".to_string()];
+        argv.extend(args.iter().map(|s| s.to_string()));
+        crate::cli::Cli::command().try_get_matches_from(argv).unwrap()
+    }
+
+    #[test]
+    fn pairs_each_line_with_the_file_it_follows() {
+        let m = ask_matches(&["ask", "q", "--file", "a.rs", "--line", "1-2", "--file", "b.rs", "--line", "9", "--file", "c.rs"]);
+        assert_eq!(
+            pair_files_lines(&m).unwrap(),
+            vec![
+                FileArg { path: "a.rs".into(), lines: Some("1-2".into()) },
+                FileArg { path: "b.rs".into(), lines: Some("9".into()) },
+                FileArg { path: "c.rs".into(), lines: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn two_line_selectors_on_one_file_are_rejected() {
+        let m = ask_matches(&["ask", "q", "--file", "a.rs", "--line", "1", "--line", "2"]);
+        let err = pair_files_lines(&m).unwrap_err().to_string();
+        assert!(err.contains("multiple --line"), "{err}");
+    }
+
+    #[test]
+    fn a_line_selector_needs_a_file_before_it() {
+        let m = ask_matches(&["ask", "q", "--line", "1", "--file", "a.rs"]);
+        let err = pair_files_lines(&m).unwrap_err().to_string();
+        assert!(err.contains("before any --file"), "{err}");
+        let m = ask_matches(&["ask", "q", "--line", "1"]);
+        assert!(pair_files_lines(&m).is_err());
+    }
+
+    #[test]
+    fn selects_lines_with_numbers_and_formats_ranges() {
+        let contents = "one\ntwo\nthree\nfour\nfive\n";
+        let mut budget = 0usize;
+        let selected = select_file_lines(contents, &[(1, 1), (3, 4)], "a.rs", "1,3-4", &mut budget).unwrap();
+        assert_eq!(selected, "1| one\n3| three\n4| four");
+        assert_eq!(format_line_ranges(&[(1, 1), (4, 5), (9, 11)]), "1,4-5,9-11");
+        assert_eq!(format_line_ranges(&[(42, 42)]), "42");
+        assert!(select_file_lines(contents, &[(6, 6)], "a.rs", "6", &mut budget).is_err());
+        // Overlapping or reordered selectors annotate the same lines once.
+        assert_eq!(format_line_ranges(&[(5, 5), (1, 3), (2, 4)]), "1-5");
+    }
+
+    #[test]
+    fn ask_message_includes_only_selected_file_lines() {
+        let dir = std::env::temp_dir().join(format!("cgu-ask-lines-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.rs");
+        fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+        let mut i = input("question");
+        i.files = vec![FileArg { path: path.display().to_string(), lines: Some("2,4".into()) }];
+        let message = ask_message(&i).unwrap();
+        assert!(message.contains(&format!("Context file: {} (lines: 2,4)", path.display())));
+        assert!(message.contains("2| two\n4| four"));
+        assert!(!message.contains("1| one"));
+        assert!(!message.contains("3| three"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runaway_range_parses_lazily_and_fails_against_the_real_file() {
+        let dir = std::env::temp_dir().join(format!("cgu-runaway-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.rs");
+        fs::write(&path, "one\n").unwrap();
+        // A huge range costs one pair, never a vector of a million indices.
+        assert_eq!(parse_line_spec("1-999999999999").unwrap(), vec![(1, 999_999_999_999usize)]);
+        let file = FileArg { path: path.display().to_string(), lines: Some("1-999999999999".into()) };
+        let mut budget = 0usize;
+        let err = load_context_file(&file, &mut budget).unwrap_err().to_string();
+        assert!(err.contains("beyond the end"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_selected_context_shares_one_byte_budget() {
+        let dir = std::env::temp_dir().join(format!("cgu-budget-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.rs");
+        fs::write(&path, vec!["x".repeat(70); 9000].join("\n")).unwrap();
+        let file = FileArg { path: path.display().to_string(), lines: Some("1-9000".into()) };
+        let mut budget = 0usize;
+        let err = load_context_file(&file, &mut budget).unwrap_err().to_string();
+        assert!(err.contains("512 KiB") && err.contains("nothing was sent"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_context_file_applies_selector_and_annotates_path() {
+        let dir = std::env::temp_dir().join(format!("cgu-load-ctx-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.rs");
+        fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+        let mut budget = 0usize;
+        let file = FileArg { path: path.display().to_string(), lines: Some("2,4".into()) };
+        let (display, contents) = load_context_file(&file, &mut budget).unwrap();
+        assert_eq!(display, format!("{} (lines: 2,4)", path.display()));
+        assert_eq!(contents, "2| two\n4| four");
+        let plain = FileArg { path: path.display().to_string(), lines: None };
+        let (display, contents) = load_context_file(&plain, &mut budget).unwrap();
+        assert_eq!(display, path.display().to_string());
+        assert_eq!(contents, "one\ntwo\nthree\nfour\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -804,7 +1072,7 @@ mod tests {
     #[test]
     fn execute_reports_an_unreadable_file_as_one_envelope() {
         let mut i = input("q");
-        i.files = vec!["/nonexistent/cgu-ask-test".into()];
+        i.files = vec![FileArg { path: "/nonexistent/cgu-ask-test".into(), lines: None }];
         i.request_id = Some("cgu-test-unreadable".into());
         let env = execute(&i, opts());
         assert_eq!(env["status"], "failed");
