@@ -158,10 +158,13 @@ impl Workspace {
             if !patch.is_empty() {
                 // Outside the worktree, under a unique name: inside, it could
                 // collide with a file of the repository itself.
+                // The counter keeps two reviews in one process apart.
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let file = std::env::temp_dir().join(format!(
-                    "chatgpt-use-review-{}-{}.patch",
+                    "chatgpt-use-review-{}-{}-{}.patch",
                     std::process::id(),
-                    crate::throttle::now_secs()
+                    crate::throttle::now_secs(),
+                    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 ));
                 std::fs::write(&file, patch)?;
                 let applied = git(dir, &["apply", "--whitespace=nowarn", &file.to_string_lossy()]);

@@ -92,9 +92,14 @@ pub fn run(args: &AskArgs, matches: &clap::ArgMatches) -> Result<()> {
     if !args.images.is_empty() && args.mode != Mode::Ask {
         anyhow::bail!("--image works with plain ask only, not --mode {:?}", args.mode);
     }
-    // Pairing is a CLI-surface concern: fail before stdin is even read.
-    let files = pair_files_lines(matches)?;
-
+    let machine = args.mode == Mode::Ask && (args.json || args.output_schema.is_some());
+    // Pairing is a CLI-surface concern: fail before stdin is even read, but
+    // still with the one envelope a machine caller was promised.
+    let files = match pair_files_lines(matches) {
+        Ok(files) => files,
+        Err(e) if machine => return print_envelope(&failure_envelope(&e, args.request_id.as_deref())),
+        Err(e) => return Err(e),
+    };
 
     let mode = if args.no_stdin {
         StdinMode::Skip
@@ -114,16 +119,9 @@ pub fn run(args: &AskArgs, matches: &clap::ArgMatches) -> Result<()> {
         return run_delegation_mode(args, &files, opts, stdin.as_deref());
     }
 
-    let machine = args.json || args.output_schema.is_some();
     let mut envelope = match stdin {
-        StdinRead::Failed(e) => {
-            // Nothing was claimed or sent; still one envelope, still the id.
-            let mut env = structured::failure(&e);
-            if let Some(id) = &args.request_id {
-                env["request_id"] = id.as_str().into();
-            }
-            env
-        }
+        // Nothing was claimed or sent; still one envelope, still the id.
+        StdinRead::Failed(e) => failure_envelope(&e, args.request_id.as_deref()),
         read => {
             let input = AskInput {
                 prompt: args.prompt.clone(),
@@ -144,14 +142,7 @@ pub fn run(args: &AskArgs, matches: &clap::ArgMatches) -> Result<()> {
 
     let status = envelope["status"].as_str().unwrap_or("failed").to_string();
     if machine {
-        println!("{envelope}");
-        let code = structured::exit_code(&status);
-        if code != 0 {
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
-            std::process::exit(code);
-        }
-        return Ok(());
+        return print_envelope(&envelope);
     }
     // Plain text, as before: the reply on stdout, a failure as an error.
     if status == "completed" {
@@ -166,6 +157,27 @@ pub fn run(args: &AskArgs, matches: &clap::ArgMatches) -> Result<()> {
         .map(str::to_string)
         .unwrap_or_else(|| format!("ask ended with status {status}"));
     Err(anyhow::anyhow!(message))
+}
+
+/// The envelope of an ask that failed before anything was claimed or sent.
+fn failure_envelope(e: &anyhow::Error, request_id: Option<&str>) -> Value {
+    let mut envelope = structured::failure(e);
+    if let Some(id) = request_id {
+        envelope["request_id"] = id.into();
+    }
+    envelope
+}
+
+/// Machine output: the envelope on stdout, its status as the exit code.
+fn print_envelope(envelope: &Value) -> Result<()> {
+    println!("{envelope}");
+    let code = structured::exit_code(envelope["status"].as_str().unwrap_or("failed"));
+    if code != 0 {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 /// The ask core: one turn, one envelope. See the module docs for what it
@@ -368,7 +380,8 @@ fn select_file_lines(contents: &str, ranges: &[(usize, usize)], path: &str, spec
         anyhow::ensure!(end <= all.len(), "--line {spec:?} on {path} selects beyond the end of the file ({} lines)", all.len());
         for n in start..=end {
             let piece = format!("{n}| {}", all[n - 1]);
-            *budget += piece.len() + 1;
+            // A newline is only written between lines.
+            *budget += piece.len() + usize::from(!out.is_empty());
             anyhow::ensure!(*budget <= SELECTED_BYTES_LIMIT, "selected context exceeds {} KiB in total (reached while reading {path}); nothing was sent. Narrow the --line selectors.", SELECTED_BYTES_LIMIT / 1024);
             if !out.is_empty() { out.push('\n'); }
             out.push_str(&piece);
@@ -377,9 +390,9 @@ fn select_file_lines(contents: &str, ranges: &[(usize, usize)], path: &str, spec
     Ok(out)
 }
 
-/// The ranges as `1,4-5,9-11` for the context-file header: sorted and merged,
-/// so reordered or overlapping selectors annotate the same lines once.
-fn format_line_ranges(ranges: &[(usize, usize)]) -> String {
+/// Sorted and merged, so reordered or overlapping selectors send and annotate
+/// each line once.
+fn merge_line_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut sorted = ranges.to_vec();
     sorted.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
@@ -389,7 +402,12 @@ fn format_line_ranges(ranges: &[(usize, usize)]) -> String {
             _ => merged.push((start, end)),
         }
     }
-    merged.iter().map(|&(s, e)| if s == e { s.to_string() } else { format!("{s}-{e}") }).collect::<Vec<_>>().join(",")
+    merged
+}
+
+/// Merged ranges as `1,4-5,9-11` for the context-file header.
+fn format_line_ranges(ranges: &[(usize, usize)]) -> String {
+    ranges.iter().map(|&(s, e)| if s == e { s.to_string() } else { format!("{s}-{e}") }).collect::<Vec<_>>().join(",")
 }
 
 /// Read one `--file` and its optional `--line` selector into the display path
@@ -397,7 +415,7 @@ fn format_line_ranges(ranges: &[(usize, usize)]) -> String {
 /// parsed before the file is read; the rendered selection adds to the ask-wide
 /// `budget`. Shared by the plain ask core and the delegation modes.
 fn load_context_file(file: &FileArg, budget: &mut usize) -> Result<(String, String)> {
-    let ranges = file.lines.as_deref().map(parse_line_spec).transpose()?;
+    let ranges = file.lines.as_deref().map(parse_line_spec).transpose()?.map(|r| merge_line_ranges(&r));
     let contents = fs::read_to_string(&file.path)
         .with_context(|| format!("failed to read context file: {}", file.path))?;
     match (ranges, file.lines.as_deref()) {
@@ -860,11 +878,39 @@ mod tests {
         let mut budget = 0usize;
         let selected = select_file_lines(contents, &[(1, 1), (3, 4)], "a.rs", "1,3-4", &mut budget).unwrap();
         assert_eq!(selected, "1| one\n3| three\n4| four");
-        assert_eq!(format_line_ranges(&[(1, 1), (4, 5), (9, 11)]), "1,4-5,9-11");
+        assert_eq!(format_line_ranges(&merge_line_ranges(&[(1, 1), (4, 4), (5, 5), (9, 11)])), "1,4-5,9-11");
         assert_eq!(format_line_ranges(&[(42, 42)]), "42");
         assert!(select_file_lines(contents, &[(6, 6)], "a.rs", "6", &mut budget).is_err());
         // Overlapping or reordered selectors annotate the same lines once.
-        assert_eq!(format_line_ranges(&[(5, 5), (1, 3), (2, 4)]), "1-5");
+        assert_eq!(merge_line_ranges(&[(5, 5), (1, 3), (2, 4)]), vec![(1, 5)]);
+    }
+
+    #[test]
+    fn overlapping_selectors_send_each_line_once() {
+        let path = std::env::temp_dir().join(format!("cgu-overlap-{}.rs", std::process::id()));
+        fs::write(&path, "one\ntwo\nthree\nfour\n").unwrap();
+        let file = FileArg { path: path.display().to_string(), lines: Some("2-4,1-3".into()) };
+        let (name, text) = load_context_file(&file, &mut 0).unwrap();
+        assert!(name.ends_with("(lines: 1-4)"), "{name}");
+        assert_eq!(text, "1| one\n2| two\n3| three\n4| four");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_selection_of_exactly_the_limit_fits() {
+        // "1| " + x + "\n" + "2| y" is exactly the limit.
+        let contents = format!("{}\ny\n", "x".repeat(SELECTED_BYTES_LIMIT - 8));
+        let text = select_file_lines(&contents, &[(1, 2)], "a", "1-2", &mut 0).unwrap();
+        assert_eq!(text.len(), SELECTED_BYTES_LIMIT);
+        assert!(select_file_lines(&contents, &[(1, 2)], "a", "1-2", &mut 1).is_err());
+    }
+
+    #[test]
+    fn a_pairing_failure_keeps_the_request_id_in_its_envelope() {
+        let m = ask_matches(&["ask", "q", "--json", "--line", "1"]);
+        let env = failure_envelope(&pair_files_lines(&m).unwrap_err(), Some("req-1"));
+        assert_eq!(env["status"], "failed");
+        assert_eq!(env["request_id"], "req-1");
     }
 
     #[test]

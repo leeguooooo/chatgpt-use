@@ -652,6 +652,7 @@ fn tool_list() -> Vec<Value> {
     vec![
         json!({
             "name": "ask",
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": true},
             "description": "Send one prompt to ChatGPT in the user's browser and wait for the reply. \
                 Returns an envelope: status completed with result.text (or the validated value when \
                 output_schema is given), or a failure status with error.kind and error.submitted.",
@@ -675,18 +676,21 @@ fn tool_list() -> Vec<Value> {
         }),
         json!({
             "name": "status",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
             "description": "Report a request from its receipt without touching the browser.",
             "inputSchema": {"type": "object", "properties": {"request_id": request_id},
                             "required": ["request_id"], "additionalProperties": false},
         }),
         json!({
             "name": "resume",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": true},
             "description": "Wait for the reply of a request whose caller lost it, without sending anything again.",
             "inputSchema": {"type": "object", "properties": {"request_id": request_id, "output_schema": schema},
                             "required": ["request_id"], "additionalProperties": false},
         }),
         json!({
             "name": "cancel",
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": true},
             "description": "Stop a request's generation. Reports cancelled only once the conversation record confirms it.",
             "inputSchema": {"type": "object", "properties": {"request_id": request_id},
                             "required": ["request_id"], "additionalProperties": false},
