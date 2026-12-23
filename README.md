@@ -1,9 +1,13 @@
 # chatgpt-use
 
+<p align="center">
+  <a href="#install">Install</a> · <a href="#three-modes">Pick a mode</a> · <a href="#use-it-from-any-agent">Agent setup</a> · <a href="#usage-cheatsheet">Commands</a> · <a href="#the-honest-caveats">Limitations</a>
+</p>
+
 > Turn your **ChatGPT web subscription** into a coding-agent backend — **no API key, no Codex billing.**
 > Built on [`chrome-use`](https://github.com/leeguooooo/chrome-use), same lineage as [`chatgpt-imagegen`](https://github.com/leeguooooo/chatgpt-imagegen) and [`cookie-use`](https://github.com/leeguooooo/cookie-use).
 
-<p align="center"><em>🧪 Experimental · <strong>v0.0.2 released</strong>. Browser main line (ask · structured delegation · <code>--model pro</code> · handoff) is live-verified; install with the one-liner below.</em></p>
+<p align="center"><em>🧪 Experimental · <a href="https://github.com/leeguooooo/chatgpt-use/releases/latest">Latest release</a>. Browser main line (ask · structured delegation · <code>--model pro</code> · handoff) is live-verified; install with the one-liner below.</em></p>
 
 ![chatgpt-use](assets/hero.png)
 
@@ -32,6 +36,13 @@ from your coding agent, this closes the gap: route the cheap-and-already-paid wo
 ---
 
 ## Three modes
+
+| Goal | Command | Where the work happens |
+| --- | --- | --- |
+| Get a second opinion on one question | `chatgpt-use ask` | Your current agent keeps control of the task. |
+| Work through a coding task | `chatgpt-use run` | ChatGPT works with the local tools enabled for the run. |
+| Connect a compatible client | `chatgpt-use serve` | Your client sends requests to the local server. |
+
 
 `chatgpt-use` is one engine — a `chrome-use`-driven **channel** to the ChatGPT web conversation (send a
 message, wait for the reply, parse it) — exposed three ways depending on **who's the brain**.
