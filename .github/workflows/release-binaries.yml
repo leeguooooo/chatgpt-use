@@ -136,3 +136,19 @@ jobs:
           files: |
             ${{ steps.package-windows.outputs.asset }}
             ${{ steps.package-windows.outputs.asset }}.sha256
+
+  names:
+    name: Shared asset names and SHA256SUMS
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          gh release download "$TAG" --dir dist --pattern 'chatgpt-use-*.tar.gz' --pattern 'chatgpt-use-*.zip'
+          sh scripts/release-assets.sh dist
+          gh release upload "$TAG" dist/* --clobber
