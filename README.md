@@ -564,7 +564,7 @@ each copy of the skill it finds: the Claude Code plugin (`claude plugin update`)
 `~/.agents/skills`, `~/.claude/skills` or `~/.codex/skills` (`git pull --ff-only`), and copied folders
 (it prints `npx skills update chatgpt-use`). Every other command checks for a newer release at most
 once a day and prints one line to stderr when there is one; `CHATGPT_USE_NO_UPDATE_CHECK=1`, the
-family-wide `USE_NO_UPDATE_CHECK=1` or `CI` turns that off. Nothing installs until you run `upgrade`.
+family-wide `USE_NO_UPDATE_CHECK=1` / `USE_NO_AUTOUPDATE=1` or `CI` turns that off. Nothing installs until you run `upgrade`.
 
 Maintainers release with `scripts/release.sh <version>` (`--dry-run` first): it tags, waits for the release binaries, then syncs the plugin marketplace.
 

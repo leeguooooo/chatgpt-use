@@ -26,8 +26,7 @@ for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu x86
     tar -czf "$tmp/out/chatgpt-use-$target.tar.gz" -C "$dir" chatgpt-use
   fi
 done
+sh scripts/release-assets.sh "$tmp/out"
 cd "$tmp/out"
-for asset in *.tar.gz *.zip; do shasum -a 256 "$asset" > "$asset.sha256"; done
-cat *.sha256 > SHA256SUMS
 shasum -a 256 -c SHA256SUMS
 mv "$tmp/out" "$GITHUB_WORKSPACE/dist"

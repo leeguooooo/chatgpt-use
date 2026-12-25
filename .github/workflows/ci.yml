@@ -22,6 +22,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked   # offline; never calls chrome-use
+      - run: sh scripts/test-release-assets.sh
 
   # The Linux release binaries must start on older distros (#6). Build them the
   # way release-binaries.yml does and check the glibc they ask for; the x86_64
